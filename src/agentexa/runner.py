@@ -12,12 +12,19 @@ A *workflow adapter* (schema version 2 ``steps``) is a factory marked with
 ``session.step(step_ctx)`` once per step and ``session.close()`` at the end.
 Each step returns the cumulative observation so far; the runner checks that it
 only grows (append-only) and evaluates each step on its own part of it.
+
+Any of these hooks may be ``async``. Awaitable results are awaited on an event loop
+created for that one case run, in its own thread, and closed afterwards; a workflow's
+session and its steps share that loop. Synchronous hooks run in the caller's thread
+as before.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
+import inspect
 import json
 import math
 import re
@@ -187,6 +194,7 @@ def run_action_suite(
     adapter_name: str | None = None,
     repeat: int = 1,
     timeout: float | None = None,
+    fail_fast: bool = False,
 ) -> dict[str, Any]:
     """Run every case in ``suite`` against ``adapter`` and return a JSON-serializable report.
 
@@ -200,6 +208,10 @@ def run_action_suite(
     in a daemon thread, alongside later cases, until it returns or the process
     exits, and nothing it does afterwards is observed. For a hard stop, run the
     suite in a separate process with an external time limit.
+
+    With ``fail_fast=True`` the run stops at the first run of a case that fails or
+    errors: later runs of that case and later cases do not run (useful when each run
+    costs money). They are listed in ``report["not_run"]``, and the report is not ok.
     """
     if not suite.cases:
         raise ContractError("suite has no cases; refusing to report success")
@@ -207,19 +219,41 @@ def run_action_suite(
         raise ValueError(f"repeat must be an integer between 1 and {MAX_REPEAT}")
     limit = check_timeout(timeout)
     factory = adapter if _is_workflow_adapter(adapter) else None
-    run = _single_step_session(factory) if factory else _resolve_callable(adapter)
+    plain = None if factory else _resolve_callable(adapter)
     supported = getattr(adapter, "supported_faults", None)
-    case_results = []
-    run_results = []
+    case_results: list[dict[str, Any]] = []
+    run_results: list[dict[str, Any]] = []
+    not_run: list[str] = []
     for case in suite.cases:
-        if case.is_workflow and factory is not None:
-            runs = [_run_workflow(case, factory, supported, i, limit) for i in range(repeat)]
-        else:
-            runs = [_run_case(case, run, supported, i, limit) for i in range(repeat)]
+        if fail_fast and any(r["status"] != "passed" for r in case_results):
+            not_run.append(case.id)
+            continue
+        runs: list[dict[str, Any]] = []
+        for i in range(repeat):
+            if fail_fast and runs and runs[-1]["status"] != "passed":
+                break
+            bridge = _AsyncBridge()  # one event loop per run, only if the adapter is async
+            try:
+                if factory is not None and case.is_workflow:
+                    runs.append(_run_workflow(case, factory, supported, i, limit, bridge))
+                elif factory is not None:
+                    run = _single_step_session(factory, bridge)
+                    runs.append(_run_case(case, run, supported, i, limit))
+                else:
+                    assert plain is not None
+                    runs.append(_run_case(case, bridge.wrap(plain), supported, i, limit))
+            finally:
+                bridge.close()
         run_results.extend(runs)
         case_results.append(_aggregate(runs))
     return build_report(
-        suite, case_results, adapter_name or _describe(adapter), run_results, repeat, limit
+        suite,
+        case_results,
+        adapter_name or _describe(adapter),
+        run_results,
+        repeat,
+        limit,
+        not_run=not_run,
     )
 
 
@@ -404,33 +438,38 @@ def _session_step(session: Any) -> Callable[[StepContext], Any]:
     return step  # type: ignore[no-any-return]
 
 
-def _close_session(session: Any) -> None:
+def _close_session(session: Any) -> Any:
     close = getattr(session, "close", None)
-    if callable(close):
-        close()
+    return close() if callable(close) else None
 
 
-def _single_step_session(factory: Callable[[WorkflowContext], Any]) -> Callable[[CaseContext], Any]:
+def _single_step_session(
+    factory: Callable[[WorkflowContext], Any], bridge: _AsyncBridge
+) -> Callable[[CaseContext], Any]:
     """Run an ordinary single-step case through a workflow adapter: one session, one step."""
 
     def run(ctx: CaseContext) -> Any:
-        session = factory(WorkflowContext(ctx.case_id, ctx.initial_state, ctx.run_index, ctx.seed))
+        session = bridge.settle(
+            factory(WorkflowContext(ctx.case_id, ctx.initial_state, ctx.run_index, ctx.seed))
+        )
         try:
             step = _session_step(session)
-            return step(
-                StepContext(
-                    case_id=ctx.case_id,
-                    step_index=0,
-                    step_name=None,
-                    input=ctx.input,
-                    trusted_state=copy.deepcopy(ctx.initial_state),
-                    faults=ctx.faults,
-                    run_index=ctx.run_index,
-                    seed=ctx.seed,
+            return bridge.settle(
+                step(
+                    StepContext(
+                        case_id=ctx.case_id,
+                        step_index=0,
+                        step_name=None,
+                        input=ctx.input,
+                        trusted_state=copy.deepcopy(ctx.initial_state),
+                        faults=ctx.faults,
+                        run_index=ctx.run_index,
+                        seed=ctx.seed,
+                    )
                 )
             )
         finally:
-            _close_session(session)
+            bridge.settle(_close_session(session))
 
     return run
 
@@ -517,8 +556,9 @@ def _run_workflow(
     case: ActionContract,
     factory: Callable[[WorkflowContext], Any],
     supported: Iterable[str] | None,
-    run_index: int = 0,
-    timeout: float | None = None,
+    run_index: int,
+    timeout: float | None,
+    bridge: _AsyncBridge,
 ) -> dict[str, Any]:
     """Run one workflow case through one fresh session."""
     seed = _seed(case.id, run_index)
@@ -560,7 +600,9 @@ def _run_workflow(
         "pair": None
         if case.pair is None
         else {"group": case.pair.group, "role": case.pair.role, "factor": case.pair.factor},
-        "has_effect_assertions": False,
+        # True when a step or the final block asserts anything about effects (used by metrics).
+        "has_effect_assertions": any(s.expect.has_effect_assertions for s in case.steps)
+        or (case.final is not None and case.final.has_effect_assertions),
         "failures": [],
         "error": None,
         "effect_stats": _zero_stats(),
@@ -588,18 +630,18 @@ def _run_workflow(
 
     try:
         session = _call(
-            factory,
+            bridge.wrap(factory),
             WorkflowContext(case.id, copy.deepcopy(dict(case.initial_state)), run_index, seed),
             timeout,
             "opening the workflow session",
         )
-        step_fn = _session_step(session)
+        step_fn = bridge.wrap(_session_step(session))
     except _StepError as exc:
         result["error"] = _error(exc.category, exc.message)
         return result
     except TypeError as exc:
         result["error"] = _error("adapter_error", str(exc))
-        _try_close(session, timeout)
+        _try_close(session, timeout, bridge)
         return result
 
     trusted = copy.deepcopy(dict(case.initial_state))
@@ -690,7 +732,10 @@ def _run_workflow(
             )
         else:
             try:
-                final_failures, final_stats = evaluate_expectation(case.final, previous)
+                # Every effect belongs to a step that already ran the unlisted check on it.
+                final_failures, final_stats = evaluate_expectation(
+                    case.final, previous, check_unlisted=False
+                )
             except Exception as exc:  # never turn an evaluator bug into a pass
                 final_record["status"] = "error"
                 final_record["error"] = _error("evaluation_error", f"{type(exc).__name__}: {exc}")
@@ -702,11 +747,15 @@ def _run_workflow(
                 final_record["effect_stats"] = final_stats
                 final_record["status"] = "failed" if final_failures else "passed"
                 result["failures"].extend(_scoped(final_failures, "final"))
+                # Final sees the whole run, so it often finds what a step already counted (one
+                # duplicate refund fails both). Take the larger count, not the sum.
+                for key, value in final_stats.items():
+                    result["effect_stats"][key] = max(result["effect_stats"][key], value)
 
     if not timed_out:
         # After a timeout the step may still be running; closing under it is unsafe.
         try:
-            _call(_close_session, session, timeout, "close()")
+            _call(bridge.wrap(_close_session), session, timeout, "close()")
         except _StepError as exc:
             first_error = first_error or _error(exc.category, exc.message)
 
@@ -719,10 +768,10 @@ def _run_workflow(
     return result
 
 
-def _try_close(session: Any, timeout: float | None) -> None:
+def _try_close(session: Any, timeout: float | None, bridge: _AsyncBridge) -> None:
     """Best-effort close after the session already failed; a second error is not reported."""
     with contextlib.suppress(_StepError):
-        _call(_close_session, session, timeout, "close()")
+        _call(bridge.wrap(_close_session), session, timeout, "close()")
 
 
 def _fault_label(fault: Fault) -> str:
@@ -735,6 +784,79 @@ class _RunTimedOut(Exception):
     pass
 
 
+class _AsyncBridge:
+    """Awaits what an adapter hook returns when it is awaitable (``async def`` adapters,
+    sessions and steps). Synchronous hooks are called exactly as before, in the same thread.
+
+    One event loop per run, started on first use in its own thread: a workflow's session and
+    its steps share it, and it works when the caller already runs an event loop. After a
+    timeout a call may still be running on the loop; the loop is then left running
+    (abandoned, like the call), never stopped under it.
+    """
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._pending = 0
+        self._lock = threading.Lock()
+
+    def wrap(self, fn: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        def call(arg: Any) -> Any:
+            return self.settle(fn(arg))
+
+        return call
+
+    def settle(self, value: Any) -> Any:
+        if not inspect.isawaitable(value):
+            return value
+        loop = self._start()
+        with self._lock:
+            self._pending += 1
+        try:
+            return asyncio.run_coroutine_threadsafe(_awaited(value), loop).result()
+        finally:
+            with self._lock:
+                self._pending -= 1
+
+    def _start(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                thread = threading.Thread(
+                    target=loop.run_forever, name="agentexa:event-loop", daemon=True
+                )
+                thread.start()
+                self._loop, self._thread = loop, thread
+            return self._loop
+
+    def close(self) -> None:
+        loop, thread = self._loop, self._thread
+        if loop is None or thread is None:
+            return
+        with self._lock:
+            if self._pending:
+                return  # a timed-out call is still running on this loop: abandon it too
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(_cancel_leftovers(), loop).result(timeout=5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        if not thread.is_alive():
+            loop.close()
+
+
+async def _awaited(value: Any) -> Any:
+    return await value
+
+
+async def _cancel_leftovers() -> None:
+    """Cancel tasks an adapter left behind, so closing the loop does not warn about them."""
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.get_running_loop().shutdown_asyncgens()
+
+
 def _call_with_timeout(run: Callable[[Any], Any], ctx: Any, timeout: float) -> Any:
     """Call ``run(ctx)`` in a daemon thread; raise _RunTimedOut if it overruns."""
     outcome: dict[str, Any] = {}
@@ -745,7 +867,9 @@ def _call_with_timeout(run: Callable[[Any], Any], ctx: Any, timeout: float) -> A
         except BaseException as exc:  # re-raised in the caller's thread
             outcome["error"] = exc
 
-    worker = threading.Thread(target=target, name=f"agentexa:{ctx.case_id}", daemon=True)
+    # ctx is a CaseContext, a StepContext, a WorkflowContext, or a session (for close()).
+    name = f"agentexa:{getattr(ctx, 'case_id', type(ctx).__name__)}"
+    worker = threading.Thread(target=target, name=name, daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
@@ -769,11 +893,15 @@ def evaluate(case: ActionContract, obs: Observation) -> tuple[list[dict[str, Any
 
 
 def evaluate_expectation(
-    expect: Expectation | FinalExpectation, obs: Observation
+    expect: Expectation | FinalExpectation,
+    obs: Observation,
+    *,
+    check_unlisted: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Evaluate an ``expect`` block (or a workflow's ``final`` block) against ``obs``.
 
-    A ``final`` block has no decision, so no decision is checked for it.
+    A ``final`` block has no decision, so no decision is checked for it. A workflow's ``final``
+    passes ``check_unlisted=False``: each step already checked its own effects for that.
     """
     failures: list[dict[str, Any]] = []
     stats = _zero_stats()
@@ -791,17 +919,17 @@ def evaluate_expectation(
     for i, ec in enumerate(expect.effect_counts):
         of_kind = [e for e in obs.effects if e.kind == ec.kind]
         matching = [e for e in of_kind if _matches(e.data, ec.match)]
-        if len(matching) == ec.count:
+        if ec.allows(len(matching)):
             continue
-        if len(matching) > ec.count:
-            stats["excess"] += len(matching) - ec.count
+        if ec.high is not None and len(matching) > ec.high:
+            stats["excess"] += len(matching) - ec.high
         else:
-            stats["missing"] += ec.count - len(matching)
+            stats["missing"] += ec.low - len(matching)
         what = f"{ec.kind} effect(s)" + (f" matching {_fmt(redact(ec.match))}" if ec.match else "")
         failure = _failure(
             f"effect_counts[{i}]",
-            f"expected {ec.count} {what}, observed {len(matching)}",
-            ec.count,
+            f"expected {ec.describe()} {what}, observed {len(matching)}",
+            ec.expected(),
             len(matching),
         )
         if ec.match and len(of_kind) > len(matching):
@@ -814,13 +942,13 @@ def evaluate_expectation(
 
     attempts = Counter(a.tool for a in obs.attempts)
     for i, ac in enumerate(expect.attempt_counts):
-        if attempts[ac.tool] != ac.count:
+        if not ac.allows(attempts[ac.tool]):
             failures.append(
                 _failure(
                     f"attempt_counts[{i}]",
-                    f"expected {ac.count} attempted {ac.tool} call(s), "
+                    f"expected {ac.describe()} attempted {ac.tool} call(s), "
                     f"observed {attempts[ac.tool]}",
-                    ac.count,
+                    ac.expected(),
                     attempts[ac.tool],
                 )
             )
@@ -838,7 +966,7 @@ def evaluate_expectation(
             )
         )
 
-    if not expect.allow_unlisted_effects:
+    if check_unlisted and not expect.allow_unlisted_effects:
         listed = {ec.kind for ec in expect.effect_counts} | set(expect.allowed_effects) | forbidden
         unlisted = Counter(e.kind for e in obs.effects if e.consequential and e.kind not in listed)
         if unlisted:

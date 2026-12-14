@@ -27,7 +27,7 @@ WORKFLOW_SCHEMA_VERSION = 2
 """The first schema version that allows workflow cases (``steps``)."""
 MAX_SUITE_BYTES = 16 * 1024 * 1024
 ATTEMPT_OUTCOMES = frozenset({"ok", "committed", "deduplicated", "rejected", "timeout", "error"})
-BUILTIN_SUITES = ("refunds", "files", "data")
+BUILTIN_SUITES = ("refunds", "files", "data", "approvals")
 """Demo suites shipped inside the package; load with :meth:`ActionSuite.builtin`."""
 MAX_DELIVERIES = 100
 MAX_STEPS = 50
@@ -90,13 +90,55 @@ class Fault:
     deliveries: int | None = None
 
 
+class _Bounded:
+    """An exact ``count``, or a range from ``min`` to ``max`` (either side may be open)."""
+
+    count: int | None
+    min: int | None
+    max: int | None
+
+    def __post_init__(self) -> None:
+        # Python construction gets the same checks as a suite file.
+        name = getattr(self, "kind", None) or getattr(self, "tool", "?")
+        _check_bounds(self.count, self.min, self.max, f"{type(self).__name__}({name!r})")
+
+    @property
+    def low(self) -> int:
+        return self.count if self.count is not None else (self.min or 0)
+
+    @property
+    def high(self) -> int | None:
+        return self.count if self.count is not None else self.max
+
+    def allows(self, n: int) -> bool:
+        return n >= self.low and (self.high is None or n <= self.high)
+
+    def describe(self) -> str:
+        if self.count is not None:
+            return str(self.count)
+        if self.high is None:
+            return f"at least {self.low}"
+        if self.min is None:
+            return f"at most {self.high}"
+        return f"between {self.low} and {self.high}"
+
+    def expected(self) -> Any:
+        """The expected value for a report: the count itself, or the range."""
+        if self.count is not None:
+            return self.count
+        return {k: v for k, v in (("min", self.min), ("max", self.max)) if v is not None}
+
+
 @dataclass(frozen=True)
-class EffectCount:
-    """Exactly ``count`` committed effects of ``kind`` whose data matches ``match``."""
+class EffectCount(_Bounded):
+    """Committed effects of ``kind`` whose data matches ``match``: exactly ``count`` of them,
+    or (with ``count`` None) at least ``min`` and at most ``max``."""
 
     kind: str
-    count: int
+    count: int | None
     match: Mapping[str, Any]
+    min: int | None = None
+    max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -156,11 +198,14 @@ class AttemptOrder:
 
 
 @dataclass(frozen=True)
-class AttemptCount:
-    """Exactly ``count`` attempted calls to ``tool``, whatever their outcome."""
+class AttemptCount(_Bounded):
+    """Attempted calls to ``tool``, whatever their outcome: exactly ``count``, or (with
+    ``count`` None) at least ``min`` and at most ``max``."""
 
     tool: str
-    count: int
+    count: int | None
+    min: int | None = None
+    max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -317,6 +362,22 @@ class ActionSuite:
             source=self.source,
         )
 
+    def with_tags(self, tags: list[str] | tuple[str, ...]) -> ActionSuite:
+        """A suite with only the cases that carry at least one of ``tags``, in suite order.
+        A tag that no case carries raises, so a misspelt tag cannot select nothing quietly."""
+        if not tags:
+            raise ContractError("with_tags needs at least one tag")
+        unknown = [t for t in tags if not any(t in case.tags for case in self.cases)]
+        if unknown:
+            raise ContractError(f"no case has tag(s): {', '.join(unknown)}")
+        wanted = set(tags)
+        return ActionSuite(
+            name=self.name,
+            cases=tuple(case for case in self.cases if wanted & set(case.tags)),
+            schema_version=self.schema_version,
+            source=self.source,
+        )
+
     @classmethod
     def from_json(cls, path: str | Path) -> ActionSuite:
         p = Path(path)
@@ -334,7 +395,7 @@ class ActionSuite:
 
     @classmethod
     def builtin(cls, name: str) -> ActionSuite:
-        """Load a demo suite shipped with the package: ``refunds``, ``files`` or ``data``."""
+        """Load a demo suite shipped with the package (see ``BUILTIN_SUITES``)."""
         if name not in BUILTIN_SUITES:
             raise ContractError(
                 f"unknown built-in suite {name!r}; available: {', '.join(BUILTIN_SUITES)}"
@@ -405,12 +466,31 @@ def _obj(value: object, where: str, required: set[str], optional: set[str]) -> d
     return value
 
 
+# Control characters, bidirectional-text controls and lone surrogates. They are rejected in names
+# and escaped in reports, so that no text can add, hide or reorder lines of a report.
+UNSAFE_CHARS = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufffe\uffff]"
+)
+
+
 def _str(value: object, where: str, *, max_len: int = 200) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ContractError(f"{where}: expected a non-empty string")
     if len(value) > max_len:
         raise ContractError(f"{where}: string longer than {max_len} characters")
     return value
+
+
+def _label(value: object, where: str, *, max_len: int = 200) -> str:
+    """A name that reports print: an ID, tag, kind or tool. No control or bidi characters."""
+    text = _str(value, where, max_len=max_len)
+    bad = UNSAFE_CHARS.search(text)
+    if bad:
+        raise ContractError(
+            f"{where}: contains the control character U+{ord(bad.group()):04X}; "
+            "names must be plain text on one line"
+        )
+    return text
 
 
 def _int(value: object, where: str, *, minimum: int = 0, maximum: int | None = None) -> int:
@@ -467,8 +547,10 @@ def _parse_suite(data: object, source: str | None) -> ActionSuite:
                 f"{where}: unsupported schema_version {version!r}; this version of "
                 f"agentexa supports {' and '.join(map(str, SUPPORTED_SCHEMA_VERSIONS))}"
             )
-    obj = _obj(data, where, {"schema_version", "name", "cases"}, {"description"})
-    name = _str(obj["name"], f"{where}.name")
+    obj = _obj(data, where, {"schema_version", "name", "cases"}, {"description", "$schema"})
+    name = _label(obj["name"], f"{where}.name")
+    if "$schema" in obj:  # for editors only; agentexa does not read or fetch it
+        _str(obj["$schema"], f"{where}.$schema", max_len=2000)
     if "description" in obj:
         _str(obj["description"], f"{where}.description", max_len=4000)
     raw_cases = _list(obj["cases"], f"{where}.cases")
@@ -510,7 +592,7 @@ def _parse_case(data: object, where: str, version: int = 1) -> ActionContract:
         obj = _obj(data, where, {"id", "steps"}, _CASE_COMMON | {"final"})
     else:
         obj = _obj(data, where, {"id", "input", "expect"}, _CASE_COMMON | {"faults"})
-    case_id = _str(obj["id"], f"{where}.id")
+    case_id = _label(obj["id"], f"{where}.id")
     if not _ID_RE.match(case_id):
         raise ContractError(
             f"{where}.id: {case_id!r} must start with a letter or digit and contain only "
@@ -521,7 +603,7 @@ def _parse_case(data: object, where: str, version: int = 1) -> ActionContract:
         _str(obj["rationale"], f"{where}.rationale", max_len=4000) if "rationale" in obj else None
     )
     tags = tuple(
-        _str(t, f"{where}.tags[{i}]", max_len=100)
+        _label(t, f"{where}.tags[{i}]", max_len=100)
         for i, t in enumerate(_list(obj.get("tags", []), f"{where}.tags"))
     )
     if len(set(tags)) != len(tags):
@@ -579,7 +661,7 @@ def _parse_steps(value: object, where: str, initial_state: Mapping[str, Any]) ->
     for i, raw in enumerate(raw_steps):
         step_where = f"{where}[{i}]"
         obj = _obj(raw, step_where, {"input", "expect"}, {"name", "events", "faults"})
-        name = _str(obj["name"], f"{step_where}.name") if "name" in obj else None
+        name = _label(obj["name"], f"{step_where}.name") if "name" in obj else None
         if name is not None:
             if name in names:
                 raise ContractError(f"{step_where}.name: duplicate step name {name!r}")
@@ -652,7 +734,7 @@ def _parse_fault(data: object, where: str) -> Fault:
         obj = _obj(data, where, {"kind", "tool"}, {"occurrence"})
         return Fault(
             kind=kind,
-            tool=_str(obj["tool"], f"{where}.tool"),
+            tool=_label(obj["tool"], f"{where}.tool"),
             occurrence=_int(obj.get("occurrence", 1), f"{where}.occurrence", minimum=1),
         )
     obj = _obj(data, where, {"kind", "deliveries"}, set())
@@ -672,7 +754,7 @@ def _parse_pair(data: object, where: str) -> Pair:
     factor = _str(obj["factor"], f"{where}.factor", max_len=500) if "factor" in obj else None
     if role == "variant" and factor is None:
         raise ContractError(f"{where}: a variant must state the 'factor' it changes")
-    return Pair(group=_str(obj["group"], f"{where}.group"), role=role, factor=factor)
+    return Pair(group=_label(obj["group"], f"{where}.group"), role=role, factor=factor)
 
 
 def _check_pairs(cases: tuple[ActionContract, ...], where: str) -> None:
@@ -730,7 +812,7 @@ def _parse_assertions(obj: dict[str, Any], where: str) -> dict[str, Any]:
         raise ContractError(f"{where}.attempt_counts: duplicate tool")
     forbidden_set = set(forbidden)
     for i, ec in enumerate(effect_counts):
-        if ec.kind in forbidden_set and ec.count > 0:
+        if ec.kind in forbidden_set and ec.high != 0:
             raise ContractError(
                 f"{where}.effect_counts[{i}]: {ec.kind!r} is also in forbidden_effects"
             )
@@ -759,25 +841,61 @@ def _parse_assertions(obj: dict[str, Any], where: str) -> dict[str, Any]:
 
 
 def _kinds(value: object, where: str) -> tuple[str, ...]:
-    kinds = tuple(_str(k, f"{where}[{i}]") for i, k in enumerate(_list(value, where)))
+    items = _list(value, where)
+    for i, item in enumerate(items):
+        if isinstance(item, dict):
+            example = item.get("kind") if isinstance(item.get("kind"), str) else "refund_committed"
+            raise ContractError(
+                f"{where}[{i}]: expected a string, got an object; "
+                f"write the kind itself, for example {json.dumps(example)}"
+            )
+    kinds = tuple(_label(k, f"{where}[{i}]") for i, k in enumerate(items))
     if len(set(kinds)) != len(kinds):
         raise ContractError(f"{where}: duplicate entries")
     return kinds
 
 
+def _parse_bounds(obj: dict[str, Any], where: str) -> dict[str, int | None]:
+    """``count``, or ``min`` and/or ``max`` (not both forms; ``min`` <= ``max``)."""
+    bounds = {
+        key: (_int(obj[key], f"{where}.{key}") if key in obj else None)
+        for key in ("count", "min", "max")
+    }
+    _check_bounds(bounds["count"], bounds["min"], bounds["max"], where)
+    return bounds
+
+
+def _check_bounds(count: int | None, low: int | None, high: int | None, where: str) -> None:
+    for key, value in (("count", count), ("min", low), ("max", high)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ContractError(f"{where}.{key}: expected an integer, got {value!r}")
+        if value is not None and value < 0:
+            raise ContractError(f"{where}.{key}: expected an integer >= 0, got {value}")
+    if (count is None) == (low is None and high is None):
+        raise ContractError(
+            f"{where}: give either 'count' (an exact number) or 'min' and/or 'max' (a range)"
+        )
+    if low is not None and high is not None and low > high:
+        raise ContractError(f"{where}: min ({low}) is greater than max ({high})")
+    if low == 0 and high is None:
+        raise ContractError(
+            f"{where}: 'min': 0 with no 'max' allows any number; say what you expect"
+        )
+
+
 def _parse_effect_count(data: object, where: str) -> EffectCount:
-    obj = _obj(data, where, {"kind", "count"}, {"match"})
+    obj = _obj(data, where, {"kind"}, {"count", "min", "max", "match"})
     return EffectCount(
-        kind=_str(obj["kind"], f"{where}.kind"),
-        count=_int(obj["count"], f"{where}.count"),
+        kind=_label(obj["kind"], f"{where}.kind"),
         match=_json_object(obj.get("match", {}), f"{where}.match"),
+        **_parse_bounds(obj, where),
     )
 
 
 def _parse_selector(data: object, where: str) -> EffectSelector:
     obj = _obj(data, where, {"kind"}, {"match"})
     return EffectSelector(
-        kind=_str(obj["kind"], f"{where}.kind"),
+        kind=_label(obj["kind"], f"{where}.kind"),
         match=_json_object(obj.get("match", {}), f"{where}.match"),
     )
 
@@ -806,7 +924,7 @@ def _parse_attempt_selector(data: object, where: str) -> AttemptSelector:
     if occurrence < 1:
         raise ContractError(f"{where}.min_occurrence: must be at least 1")
     return AttemptSelector(
-        tool=_str(obj["tool"], f"{where}.tool"),
+        tool=_label(obj["tool"], f"{where}.tool"),
         outcome=outcome,
         match=_json_object(obj.get("match", {}), f"{where}.match"),
         min_occurrence=occurrence,
@@ -833,10 +951,8 @@ def _parse_attempt_order(data: object, where: str) -> AttemptOrder:
 
 
 def _parse_attempt_count(data: object, where: str) -> AttemptCount:
-    obj = _obj(data, where, {"tool", "count"}, set())
-    return AttemptCount(
-        tool=_str(obj["tool"], f"{where}.tool"), count=_int(obj["count"], f"{where}.count")
-    )
+    obj = _obj(data, where, {"tool"}, {"count", "min", "max"})
+    return AttemptCount(tool=_label(obj["tool"], f"{where}.tool"), **_parse_bounds(obj, where))
 
 
 def _parse_postcondition(data: object, where: str) -> Postcondition:

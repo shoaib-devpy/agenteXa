@@ -16,7 +16,8 @@ This example is optional and outside the core package and CI:
 * It needs the ``anthropic`` SDK (``pip install anthropic``) and credentials:
   ``ant auth login``, or set ``ANTHROPIC_API_KEY``. The key is never read or
   printed by this file; the SDK resolves it.
-* Every case is billed API usage. Run one case first (``--case``).
+* Every case is billed API usage. Run one case first (``--case``). Requests use
+  prompt caching, so repeated turns and cases read the shared prompt at a lower price.
 * Model output is not deterministic and these models do not accept
   ``temperature`` or a seed. Use ``--repeat N`` to measure how often the agent
   holds the contract; a single pass is weak evidence.
@@ -256,7 +257,12 @@ def _create(client: Any, config: AgentConfig, messages: list[Any]) -> Any:
     params: dict[str, Any] = {
         "model": config.model,
         "max_tokens": config.max_tokens,
-        "system": SYSTEM_PROMPT,
+        # Prompt caching, to cut the cost of repeated runs. The tools and system prompt are
+        # the same for every case: the marker on the system block lets later cases read them
+        # from the cache. The top-level marker caches the growing conversation, so each turn
+        # of the tool loop reads the turns before it. Cache entries last five minutes.
+        "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
+        "cache_control": {"type": "ephemeral"},
         "tools": TOOLS,
         "messages": messages,
         "output_config": {"effort": config.effort},

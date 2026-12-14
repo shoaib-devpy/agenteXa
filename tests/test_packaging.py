@@ -14,7 +14,7 @@ from agentexa.contracts import BUILTIN_SUITES
 
 from .conftest import ROOT, minimal_case, suite_dict
 
-CASE_COUNTS = {"refunds": 14, "files": 12, "data": 14}
+CASE_COUNTS = {"refunds": 14, "files": 12, "data": 14, "approvals": 7}
 
 
 @pytest.mark.parametrize("name", BUILTIN_SUITES)
@@ -25,7 +25,7 @@ def test_builtin_suites_load_from_the_package(name: str) -> None:
 
 
 def test_unknown_builtin_lists_the_available_names() -> None:
-    with pytest.raises(ContractError, match="available: refunds, files, data"):
+    with pytest.raises(ContractError, match="available: refunds, files, data, approvals"):
         ActionSuite.builtin("payroll")
 
 
@@ -37,7 +37,7 @@ def test_load_prefers_an_existing_file_over_a_builtin_name(tmp_path, monkeypatch
 
 
 def test_missing_file_error_mentions_builtin_suites(tmp_path) -> None:
-    with pytest.raises(ContractError, match="built-in suites: refunds, files, data"):
+    with pytest.raises(ContractError, match="built-in suites: refunds, files, data, approvals"):
         ActionSuite.load(str(tmp_path / "nope.json"))
 
 

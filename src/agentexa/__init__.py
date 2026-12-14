@@ -1,6 +1,6 @@
 """AgenteXa: contract and regression tests for consequential agent actions."""
 
-__version__ = "0.1.0a1"
+__version__ = "0.1.0a2"
 
 from .contracts import (
     ActionContract,
@@ -10,7 +10,9 @@ from .contracts import (
     Fault,
 )
 from .harness import HARNESS_FAULTS, Harness
+from .junit import render_junit
 from .observation import Attempt, Effect, Observation, ObservationError
+from .report import compare_reports, render_text
 from .runner import (
     CaseContext,
     StepContext,
@@ -39,6 +41,9 @@ __all__ = [
     "ToolTimeout",
     "WorkflowContext",
     "__version__",
+    "compare_reports",
+    "render_junit",
+    "render_text",
     "run_action_suite",
     "supports_faults",
     "workflow_adapter",

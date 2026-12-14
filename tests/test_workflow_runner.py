@@ -287,8 +287,9 @@ def test_forgetting_idempotency_between_steps_fails_the_repeat_step_and_final() 
         "final.postconditions[0]",
     ]
     assert case["steps"][2]["effect_stats"]["excess"] == 1
-    assert case["effect_stats"]["excess"] == 1  # steps only; final reported separately
     assert case["final"]["effect_stats"]["excess"] == 1
+    # The same extra refund failed step 2 and final: the case counts it once.
+    assert case["effect_stats"]["excess"] == 1
 
 
 def test_unnamed_steps_are_labelled_by_index() -> None:

@@ -116,6 +116,7 @@ def test_reference_passes_everything(demo_suite) -> None:
         "runs_per_case": 1,
         "timeout_seconds": None,
         "flaky": 0,
+        "not_run": 0,
     }
 
 

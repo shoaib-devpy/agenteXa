@@ -259,6 +259,12 @@ def test_request_parameters_and_history() -> None:
     assert first["output_config"] == {"effort": "low"}
     assert first["betas"] == [llm.FALLBACK_BETA] and first["fallbacks"] == "default"
     assert "temperature" not in first and "tool_choice" not in first
+    # Prompt caching: the shared system prompt, and the growing conversation.
+    assert first["system"] == [
+        {"type": "text", "text": llm.SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}
+    ]
+    assert first["cache_control"] == {"type": "ephemeral"}
+    assert all(call["system"] == first["system"] for call in client.calls)  # never changes
     assert all(
         t["strict"] and t["input_schema"]["additionalProperties"] is False for t in first["tools"]
     )

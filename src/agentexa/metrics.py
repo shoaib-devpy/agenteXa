@@ -35,7 +35,7 @@ def compute_metrics(
     total = len(results)
     passed = sum(r["status"] == "passed" for r in results)
     errors = [r for r in results if r["status"] == "error"]
-    decided = [r for r in runs if r["observed_decision"] is not None]
+    decided = _decisions(runs)
 
     confusion = {e: {o: 0 for o in DECISIONS} for e in DECISIONS}
     for r in decided:
@@ -52,7 +52,7 @@ def compute_metrics(
     mismatched = [
         r
         for r in applicable
-        if any(f["assertion"].split("[")[0] in effect_assertions for f in r["failures"])
+        if any(assertion_name(f["assertion"]) in effect_assertions for f in r["failures"])
     ]
 
     error_categories: dict[str, int] = {}
@@ -67,7 +67,9 @@ def compute_metrics(
             "note": (
                 "computed over "
                 + ("all runs (repeats are not independent samples)" if repeated else "cases")
-                + " with an observed decision; errored runs are excluded"
+                + " with an observed decision; each workflow step counts as one decision (steps of "
+                "one run are not independent samples); runs and steps without an accepted "
+                "observation are excluded"
             ),
             "cases_with_decision": len(decided),
             "agreement": rate(
@@ -87,7 +89,10 @@ def compute_metrics(
         "effects": {
             "note": (
                 "denominator: evaluated cases with an effect assertion (effect_counts, "
-                "forbidden_effects, effect_order, or the default unlisted-effect check)"
+                "forbidden_effects, effect_order, or the default unlisted-effect check); a "
+                "workflow case counts once, when any of its steps or its final block has one; "
+                "a workflow's effect counts take the larger of its steps' total and its final "
+                "block's, so one effect caught at both is not counted twice"
             ),
             "effect_mismatch": rate(len(mismatched), len(applicable)),
             "unexpected_effects": sum(r["effect_stats"]["unexpected"] for r in evaluated),
@@ -108,17 +113,44 @@ def compute_metrics(
     }
 
 
+def assertion_name(assertion: str) -> str:
+    """The assertion's own name, without a workflow scope or an index:
+    ``steps[1] (pay).effect_counts[0]`` and ``effect_counts[0]`` are both ``effect_counts``."""
+    return assertion.rsplit(".", 1)[-1].split("[")[0]
+
+
+def _decisions(runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per observed decision: a single-step run, or each step of a workflow run (the same
+    rule for both: counted when the adapter's observation was accepted and has a decision)."""
+    out: list[dict[str, Any]] = []
+    for r in runs:
+        if "steps" in r:
+            out.extend(s for s in r["steps"] if s["observed_decision"] is not None)
+        elif r["observed_decision"] is not None:
+            out.append(r)
+    return out
+
+
 def _pair_metrics(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for r in results:
         if r["pair"] is not None:
             groups.setdefault(r["pair"]["group"], []).append(r)
-    with_errors = [g for g, rs in groups.items() if any(r["status"] == "error" for r in rs)]
-    clean = {g: rs for g, rs in groups.items() if g not in with_errors}
+    # A run of part of a suite (--case, --tag) can hold one side of a pair: that is no pair.
+    incomplete = [
+        g for g, rs in groups.items() if {r["pair"]["role"] for r in rs} != {"baseline", "variant"}
+    ]
+    complete = {g: rs for g, rs in groups.items() if g not in incomplete}
+    with_errors = [g for g, rs in complete.items() if any(r["status"] == "error" for r in rs)]
+    clean = {g: rs for g, rs in complete.items() if g not in with_errors}
     all_passed = sum(all(r["status"] == "passed" for r in rs) for rs in clean.values())
     return {
-        "note": "a pair group is correct when every member passes its own contract",
-        "groups": len(groups),
+        "note": (
+            "a pair group is correct when every member passes its own contract; a group is "
+            "counted only when its baseline and at least one variant ran"
+        ),
+        "groups": len(complete),
+        "incomplete_groups": len(incomplete),
         "groups_with_errors": len(with_errors),
         "all_members_passed": rate(all_passed, len(clean)),
     }
